@@ -112,6 +112,8 @@ def main():
     print("ブラウニーで進めるプロジェクトを選んでください。")
     for i, c in enumerate(cands, 1):
         print(f"  {i:2d}. {c}  PENDING {pending_count(c)}件" + ("  ← 前回" if c in prev else ""))
+    print("   0. どのプロジェクトも選ばず、クエストボードだけを進める")
+    print("（クエストボードの未着手は、選んだプロジェクトの票が尽きた後に1件ずつ進めます。本流へは入れず、確認待ちにします）")
     print("番号をスペース区切りで入力（Enter だけ＝前回と同じ）:")
     while True:
         try:
@@ -119,6 +121,10 @@ def main():
         except (EOFError, KeyboardInterrupt):
             print("\n選べないので始めません。")
             return 1
+        if text.split() == ["0"]:
+            write_back(cands, set(), lines)
+            print("→ クエストボードだけで始めます（仕分けはしません。inbox.md も読みません）")
+            return 0
         if not text.strip():
             chosen = [c for c in cands if c in prev]
             if not chosen:
@@ -139,5 +145,40 @@ def main():
     return 0
 
 
+WAKE_FILE = os.path.join(HOME, "wake_at.txt")
+WAKE_DEFAULT = "07:00"
+WAKE_RE = re.compile(r"^([01]?\d|2[0-3]):[0-5]\d$")
+
+
+def ask_wake():
+    """起きる時刻を聞いて wake_at.txt に書く（[W-007] 朝の守り）。Enter＝前回のまま。0＝守りを切る。
+    ブラウニーは、起きたときに5時間枠が空で残るよう、この時刻から逆算してトークンを使うのをやめる。"""
+    try:
+        with open(WAKE_FILE, encoding="utf-8") as f:
+            prev = f.read().strip() or WAKE_DEFAULT
+    except OSError:
+        prev = WAKE_DEFAULT
+    shown = "朝の守りなし" if prev == "0" else prev
+    print(f"起きる時刻を入力（例 7:30。Enter＝前回と同じ {shown}・0＝朝の守りを切る）:")
+    print("  起きたときに5時間枠が空で残るよう、ブラウニーはこの時刻から逆算してトークンを使うのをやめます。")
+    while True:
+        try:
+            text = input("> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            text = ""
+        if not text:
+            value = prev
+            break
+        if text == "0" or WAKE_RE.match(text):
+            value = text if text == "0" else "%02d:%s" % (int(text.split(":")[0]), text.split(":")[1])
+            break
+        print("「7:30」の形か 0 で入力してください。")
+    with open(WAKE_FILE, "w", encoding="utf-8", newline="\n") as f:
+        f.write(value + "\n")
+    print("→ 朝の守りなしで始めます" if value == "0" else f"→ 起きる時刻 {value}（前の5時間で新しい5時間枠を始めません）")
+    return 0
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    rc = main()
+    sys.exit(rc if rc else ask_wake())

@@ -14,7 +14,7 @@
 止まる条件: STOP ファイル（ブラウニーを止める.bat）／一晩の上限額／ウィンドウを閉じた
 利用枠（[W-002]）: 5時間枠の使用率がしきい値に達したら新しいセッションを始めず、枠が戻る時刻までトークン0で待ってから再開する。
 """
-import datetime, glob, hashlib, hmac, json, os, re, secrets, shutil, subprocess, sys, tempfile, time, traceback, uuid
+import datetime, glob, hashlib, hmac, importlib.util, json, os, re, secrets, shutil, subprocess, sys, tempfile, time, traceback, uuid
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 if ROOT not in sys.path:
@@ -92,6 +92,15 @@ USAGE_PROBE_SEC = int(os.environ.get("NIGHT_USAGE_PROBE_SEC", "600"))       # �
 USAGE_PROBE_MODEL = os.environ.get("NIGHT_USAGE_PROBE_MODEL", "")           # 空＝作業と同じモデル（モデル別の枠で、読み直しだけ通るのを避ける）
 USAGE_RETRY_SEC = int(os.environ.get("NIGHT_USAGE_RETRY_SEC", "600"))       # 戻る時刻が分からない上限のとき、確かめ直すまでの待ち（続けて当たると倍々に延ばす。最長60分）
 USAGE_MARGIN_SEC = int(os.environ.get("NIGHT_USAGE_MARGIN_SEC", "60"))           # 戻る時刻からこの秒数だけ遅らせて再開する（ちょうどだと、まだ戻っていないことがある）
+# 朝の守り（[W-007]・2026-11-14 エヴァ「朝起きたらトークンがなくなっていましたが一番怖い」）。起きる時刻に5時間枠が空で残るよう、
+# 起きる時刻の5時間前より後に新しい5時間枠を始めない。今の5時間枠が起きる時刻までに戻るなら、その枠の終わりまでは使う。
+WAKE_FILE = os.path.join(HOME, "wake_at.txt")      # 選択画面が書く（HH:MM。0＝朝の守りを切る）。NIGHT_WAKE_AT が優先
+WAKE_DEFAULT = "07:00"
+MORNING_SPAN_SEC = 5 * 3600                        # 5時間枠の長さ
+MORNING_MIN_SEC = int(os.environ.get("NIGHT_MORNING_MIN_SEC", "1800"))  # 締め切りまでこれより短ければ、新しいセッションを始めず夜を終える
+# 7日枠は「その週の余り」だけ使う（[W-007]）。使用率が週の経過に沿った線（このまま進むと週末にちょうど使い切る線）以上なら、新しい票を始めない
+WEEK_PACE = float(os.environ.get("NIGHT_WEEK_PACE", "1.0"))  # 線の傾き（1.0＝経過の割合どおり）。0＝見ない（固定の NIGHT_USAGE_WEEK_HOLD_PCT だけ）
+WEEK_PACE_FLOOR = float(os.environ.get("NIGHT_WEEK_PACE_FLOOR", "5"))  # 線の下限（%）。週の始まりの数時間、線がほぼ 0% で一切動けなくなるのを避ける
 # ブラウニーが合流しないプロジェクト（③8）と、decide を合流しないゲームのプロジェクト（③6）。走査の根からの相対パス
 NO_MERGE_PROJECTS = [p.strip() for p in os.environ.get(
     "NIGHT_NO_MERGE_PROJECTS", "").split(",") if p.strip()]
@@ -142,12 +151,46 @@ def night_date():
 
 
 def toast(title, body):
+    if os.environ.get("NIGHT_NO_TOAST") == "1":
+        return  # 試験用（在席中に、試験の「ログイン切れ」の通知を本物と取り違えさせない）
     try:
         sys.path.insert(0, os.path.expanduser("~/.claude/hooks"))
         from toast import toast as _t
         _t(title, body)
     except Exception:
         pass
+
+
+NOTIFY_FILE = os.environ.get("NIGHT_NOTIFY_FILE") or os.path.expanduser("~/.claude/brownie_notify.json")
+
+
+def phone(title, body):
+    """スマホへ知らせる（[W-005]）。送り先は NOTIFY_FILE＝{"kind": "ntfy" か "discord", "url": 送り先}。無ければ何もしない。失敗しても黙って戻る。
+    砂場・偽の claude のときは、NIGHT_NOTIFY_FILE を渡したときだけ送る（試験が本物のスマホを鳴らさない）。"""
+    try:
+        if not production() and not os.environ.get("NIGHT_NOTIFY_FILE"):
+            return
+        cfg = read_json(NOTIFY_FILE, None)
+        if not isinstance(cfg, dict) or not cfg.get("url"):
+            return
+        import urllib.request
+        url = str(cfg["url"]).rstrip("/")
+        if cfg.get("kind") == "discord":
+            data = {"content": f"**{title}**\n{body}"}
+        else:  # ntfy。題に日本語を入れるので、ヘッダーではなく JSON で送る（送り先は https://ntfy.sh/<トピック> の形）
+            url, topic = url.rsplit("/", 1)
+            data = {"topic": topic, "title": title, "message": body, "priority": 4}
+        req = urllib.request.Request(url, data=json.dumps(data, ensure_ascii=False).encode("utf-8"),
+                                     headers={"Content-Type": "application/json", "User-Agent": "brownie-runner"})
+        urllib.request.urlopen(req, timeout=10).close()
+    except Exception as ex:
+        log(f"  スマホへの知らせを送れなかった: {type(ex).__name__}")
+
+
+def alert(title, body):
+    """人が来ないと進まないことを知らせる（PC の通知とスマホの両方）。"""
+    toast(title, body)
+    phone(title, body)
 
 
 def keep_awake(on):
@@ -302,12 +345,69 @@ def remaining_budget():
 
 
 def night_over():
-    return END_TS is not None and time.time() >= END_TS
+    return (END_TS is not None and time.time() >= END_TS) or morning_closed()
 
 
 def session_end_cap():
-    """セッションの時間切れの上限（夜の終わり＋延長。夜の終わりを過ぎて何時間も走らせない）。"""
-    return None if END_TS is None else END_TS + END_GRACE_SEC
+    """セッションの時間切れの上限（夜の終わり＋延長と、朝の守りの締め切りの早い方。夜の終わりを過ぎて何時間も走らせない）。"""
+    caps = [END_TS + END_GRACE_SEC] if END_TS is not None else []
+    m = morning_cap()
+    if m is not None:
+        caps.append(m)
+    return min(caps) if caps else None
+
+
+WAKE_TS = None   # 起きる時刻（run_night が起動時に1回だけ決める。関門の中・試験では None＝朝の守りなし）
+
+
+def wake_clock():
+    """起きる時刻 (時, 分)。切ってあれば None。読めない値は既定の時刻にする（守りを黙って外さない）。"""
+    raw = os.environ.get("NIGHT_WAKE_AT")
+    if raw is None:
+        raw = read_text(WAKE_FILE, WAKE_DEFAULT).strip() or WAKE_DEFAULT
+    raw = raw.strip()
+    if raw in ("0", "off", "なし"):
+        return None
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", raw)
+    if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
+        log(f"起きる時刻「{raw}」が読めないので {WAKE_DEFAULT} にする")
+        m = re.fullmatch(r"(\d{1,2}):(\d{2})", WAKE_DEFAULT)
+    return int(m.group(1)), int(m.group(2))
+
+
+def compute_wake(started):
+    """起動の後の、最初の起きる時刻（timestamp）。切ってあれば None。"""
+    hm = wake_clock()
+    if hm is None:
+        return None
+    w = started.replace(hour=hm[0], minute=hm[1], second=0, microsecond=0)
+    if w <= started:
+        w += datetime.timedelta(days=1)
+    return w.timestamp()
+
+
+def morning_cap(tnow=None):
+    """朝の守りの締め切り（これより後にトークンを使うと、起きる時刻に5時間枠が残らない）。守りが無ければ None。
+    5時間枠は、その枠で最初に使った時刻から5時間で戻る。だから ①今の枠が起きる時刻までに戻るなら、その枠の終わりまでは使ってよい
+    ②新しい枠を始めてよいのは、起きる時刻の5時間前まで。締め切りは ①と②の遅い方（今の枠が起きる時刻より後に戻るなら ②だけ）。"""
+    if WAKE_TS is None:
+        return None
+    tnow = time.time() if tnow is None else tnow
+    quiet = WAKE_TS - MORNING_SPAN_SEC
+    five = usage_window.live(usage_state(), tnow).get("five_hour")
+    if five and five["resetsAt"] <= WAKE_TS:
+        return max(quiet, five["resetsAt"] - USAGE_MARGIN_SEC)
+    return quiet
+
+
+def morning_closed():
+    m = morning_cap()
+    return m is not None and m - time.time() < MORNING_MIN_SEC
+
+
+def morning_reason():
+    return (f"朝に5時間枠を残すため（起きる時刻 {datetime.datetime.fromtimestamp(WAKE_TS):%m/%d %H:%M}。"
+            f"これより後に使うと、起きたときに5時間枠が戻っていない）")
 
 
 def disk_problem(paths=None):
@@ -383,7 +483,7 @@ def project_selected(path):
 
 # ---------------------------------------------------------------- 仕分けへ渡す手がかり（機械で拾う・トークン0）
 # PENDING と HANDOFF §0 だけを見ていると、DECISIONS.md にだけ書かれた残り仕事（「ついでに直したい（未実行）」「未着手」「残り:」）と、
-# TODO.md に投げられたそのプロジェクトの行を取りこぼす（[W-004]）。仕分け役に DECISIONS.md を読ませると高くつくので、
+# 思いつきと考えたこと.md（旧 TODO.md） に投げられたそのプロジェクトの行を取りこぼす（[W-004]）。仕分け役に DECISIONS.md を読ませると高くつくので、
 # 司令塔が行だけ抜いて `パス:行` 付きで渡し、仕分け役は要る節だけ範囲指定で読む。
 LEADS_ON = os.environ.get("NIGHT_LEADS", "1") != "0"
 LEADS_TAIL_LINES = int(os.environ.get("NIGHT_LEADS_TAIL_LINES", "400"))    # DECISIONS.md の末尾から見る行数
@@ -393,7 +493,7 @@ LEAD_RE = re.compile(r"ついでに|未着手|未実行|未実装|未対応|や�
 LEAD_NONE_RE = re.compile(r"[:：]\s*(?:\*\*)?\s*(?:なし|無し|ありません)\s*[。.]?\s*$")  # 「未解決: なし」は手がかりではない
 LEAD_ID_RE = re.compile(r"\[?([A-Z]+-(?:\d{3,}|NEW)[^\s\]]*)")
 TODO_PY = os.environ.get("NIGHT_TODO_PY") or os.path.join(os.path.expanduser("~"), ".claude", "tools", "todo.py")
-TODO_FILE = os.path.join(EVAR, "TODO.md")
+TODO_FILE = os.path.join(EVAR, "マネージャー", "思いつきと考えたこと.md")  # 2026-11-25 に TODO.md から改名。2026-11-05 に直下から移した
 
 
 def lead_projects(files=None):
@@ -419,7 +519,7 @@ def decision_leads(d):
 
 
 def todo_leads(d):
-    """TODO.md のうち、そのプロジェクトに属する開いている行（todo.py の出力のまま）。道具か TODO.md が無ければ空。"""
+    """思いつきと考えたこと.md のうち、そのプロジェクトに属する開いている行（todo.py の出力のまま）。道具か 思いつきと考えたこと.md が無ければ空。"""
     rel = os.path.relpath(d, EVAR).replace("\\", "/")
     if rel == "." or not (os.path.isfile(TODO_FILE) and os.path.isfile(TODO_PY)):
         return []
@@ -599,6 +699,7 @@ def finish_claude(h):
         res = {"is_error": True, "result": (err or plain)[-800:] or f"終了コード {h['p'].returncode}",
                "total_cost_usd": float(h.get("cap") or 0), "_cost_estimated": True}
     res["_sec"] = round(time.time() - h["t0"])
+    auth_note(res)
     if hit_usage_limit(res):
         _limit["hit"] = True
         usage_keep("result", {k: v for k, v in res.items() if k not in ("usage", "modelUsage", "permission_denials")}, h.get("sid"))
@@ -694,6 +795,73 @@ def hit_usage_limit(res):
         re.search(r"usage limit|rate limit|hit your limit|limit (will )?reset|上限", text, re.I))
 
 
+# ---------------------------------------------------------------- ログイン切れ（[W-005]）
+# 2026-10-13: ターミナル版 claude のログインが切れていて、仕分けが「作業票を書けなかった」になり、そのまま 11時間半 黙って待った。
+# どのセッションの結果でも認証のエラーを見分け、小さな1往復で確かめ直してから、理由つきで夜を終える（待っても直らない）。
+AUTH_WARN_DAYS = float(os.environ.get("NIGHT_AUTH_WARN_DAYS", "5"))
+AUTH_FIX = "ターミナルで claude auth login を実行してから、もう一度「ブラウニーを始める」を押してください"
+AUTH_REASON = "ログインが切れている"
+CRED_FILE = os.environ.get("NIGHT_CRED_FILE") or os.path.expanduser("~/.claude/.credentials.json")
+_auth = {"broken": None}  # 認証のエラーを返したセッションの結果の文（無ければ None）
+
+
+def auth_broken(res):
+    if not res.get("is_error"):
+        return False
+    text = str(res.get("result") or "")
+    return res.get("api_error_status") == 401 or bool(re.search(
+        r"failed to authenticate|oauth (session|token)[^\n]{0,40}(expired|revoked|invalid)|authentication_error|invalid api key|not logged in|run /login",
+        text, re.I))
+
+
+def auth_note(res):
+    if auth_broken(res):
+        _auth["broken"] = str(res.get("result") or "")[:200]
+    return res
+
+
+def auth_days_left():
+    """ログインの期限（更新用トークンの期限）までの日数。分からなければ None。トークンの値は読まない。"""
+    if os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
+        return None  # 長く持つトークン（claude setup-token）で動かしているときは、資格情報ファイルの期限は関係ない
+    try:
+        exp = (read_json(CRED_FILE, {}).get("claudeAiOauth") or {}).get("refreshTokenExpiresAt")
+        return (float(exp) / 1000 - time.time()) / 86400 if exp else None
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+def auth_preflight():
+    """始める前に、小さな1往復でログインを確かめる。切れていたら False（エヴァがまだ PC の前にいるうちに知らせる）。"""
+    left = auth_days_left()
+    if left is not None and left < AUTH_WARN_DAYS:
+        log(f"⚠ ログインの期限まであと {max(0, left):.1f} 日（資格情報ファイルの更新用トークンの期限。目安）。切れる前に claude auth login をやり直すと止まらない")
+        toast(f"ブラウニー: ログインの期限まであと {max(0, left):.0f} 日", "切れる前に、ターミナルで claude auth login をやり直してください")
+    if os.path.exists(STOP):
+        # 前の回の「止める」の残り。残っていると小さな1往復がすぐ止められて、確かめられない（2026-10-13 に本物で踏んだ）。run_night も始めに消している
+        os.remove(STOP)
+    ok = usage_probe()
+    if _auth["broken"]:
+        log(f"{AUTH_REASON}ので始めない（{_auth['broken']}）。{AUTH_FIX}")
+        alert("ブラウニーを始めませんでした（ログイン切れ）", AUTH_FIX)
+        return False
+    if ok is None:
+        log("  始める前のログインの確認が終わらなかった（認証のエラーではない）。このまま始める。切れていれば最初のセッションで分かる")
+    return True
+
+
+def auth_stop():
+    """認証のエラーが出ていたら、小さな1往復で確かめ直す。本当に切れていれば、夜を終える理由を返す（通れば None）。"""
+    if not _auth["broken"]:
+        return None
+    was, _auth["broken"] = _auth["broken"], None
+    if usage_probe() is True:
+        log(f"認証のエラーが1回出たが、確かめ直したら通ったので続ける（{was}）")
+        return None
+    _auth["broken"] = _auth["broken"] or was
+    return f"{AUTH_REASON}（{AUTH_FIX}）"
+
+
 def overloaded(res):
     return res.get("api_error_status") in (500, 502, 503, 529) or "overloaded" in str(res.get("result") or "").lower()
 
@@ -785,7 +953,13 @@ def usage_over(follow=False):
         hold = max(USAGE_HOLD_PCT, USAGE_FOLLOW_PCT) if follow else USAGE_HOLD_PCT
         week = max(USAGE_WEEK_HOLD_PCT, USAGE_FOLLOW_PCT) if follow else USAGE_WEEK_HOLD_PCT
         # 戻る時刻から USAGE_MARGIN_SEC の間は、まだ戻っていないものとして扱う（ちょうどの時刻に始めると、断られることがある）
-        return usage_window.verdict(usage_state(), time.time() - USAGE_MARGIN_SEC, hold, week)
+        v = usage_window.verdict(usage_state(), time.time() - USAGE_MARGIN_SEC, hold, week)
+        if v is None and not follow and WEEK_PACE > 0:
+            # 7日枠が週の経過の線を超えている間は、新しい票を始めない（[W-007]）。走り終えた票の評価役・解消役（follow）は止めない
+            pc = usage_window.week_pace(usage_state(), time.time(), WEEK_PACE, WEEK_PACE_FLOOR)
+            if pc and pc["pct"] >= pc["line"]:
+                v = {"window": "seven_day", "pct": int(round(pc["pct"])), "until": pc["until"], "pace": round(pc["line"])}
+        return v
     except Exception:
         return None
 
@@ -827,6 +1001,7 @@ def usage_probe():
     ledger_add({"at": now().isoformat(timespec="seconds"), "night": night_date(), "kind": "probe", "session_id": sid,
                 "cost": float(res.get("total_cost_usd") or 0), "sec": round(time.time() - t0), "is_error": res.get("is_error"),
                 "result": str(res.get("result"))[:120]})
+    auth_note(res)
     if hit_usage_limit(res):
         usage_keep("result", res, sid)
         return False
@@ -930,6 +1105,8 @@ def usage_gate(refresh=False):
         return None
     name = usage_window.ja(v["window"]) if v["window"] else "利用枠"
     what = f"{name} {v['pct']}%" if v["window"] else "利用上限に当たった（戻る時刻は分からない）"
+    if v.get("pace") is not None:
+        what += f"（週の経過の線 {v['pace']}% を超えている＝この週の余りが無い）"
     if not USAGE_WAIT:
         return f"{what} に達した（NIGHT_USAGE_WAIT=0 なので、待たずに終える）"
     wake = v["until"] + (USAGE_MARGIN_SEC if v["window"] else 0)
@@ -1098,6 +1275,9 @@ def triage():
     data = read_json(TONIGHT, None)
     if data is None:
         log(f"仕分けが作業票を書けなかった: {str(res.get('result'))[:200]}")
+        if res.get("is_error") and not auth_broken(res) and not hit_usage_limit(res):
+            # ログイン切れ・利用上限は別の道で知らせる。それ以外のエラーも、黙って「作業票が尽きた」の待機に入らない（[W-005]）
+            alert("ブラウニーの仕分けが失敗しました", str(res.get("result"))[:120] + "。BrownieProject/state/runner.log を見てください")
         if moved and prev.get("night") == night_date():
             # この呼び出しで退避した今夜の票を戻す。戻さないと tonight.json が無いままになり、合流待ちの票の再試行も夜の締めも票を見失う。
             # 前の夜の票・いつのものか分からない .prev は戻さない（戻すと、step が今夜の名前を付けて今夜の票として動かしてしまう）
@@ -1346,8 +1526,8 @@ def precheck_clash(t, cache=None):
     見ないもの: もう始めた票（ブランチがある）・git の無いプロジェクト・記録（RECORD_DOCS）。記録は仕分けの契約でほぼ全部の票の
     files に入るので、見ると、別のセッションが居るプロジェクトの票が1枚も始まらなくなる（NIGHT_PRECHECK_RECORDS=1 で見る）。
     フォルダで書かれた担当は、追跡しているファイルの変更だけを見る（追跡外は退避先や生成物が常にあり、いつまでも空かない）。"""
-    if not PRECHECK or t.get("branch") or not t.get("files"):
-        return []
+    if not PRECHECK or t.get("branch") or not t.get("files") or t.get("quest"):
+        return []  # クエストは本流へ入れない（ブランチに残す）ので、本体の書きかけと重なっても困らない
     try:
         root = repo_root(t.get("project_dir"))
     except NotUsable:
@@ -1425,7 +1605,7 @@ def ensure_worktree(t):
     base = git(["symbolic-ref", "--short", "HEAD"], root).stdout.strip()
     if not base:
         return cannot(f"本流 {root} が detached HEAD（どのブランチへ合流させるか決められない）", repo=root)
-    branch = t.get("branch") or f"night/{night_date()}/{t['id']}"
+    branch = t.get("branch") or t.get("quest_branch") or f"night/{night_date()}/{t['id']}"
     wt = os.path.join(WORKTREES, night_date(), re.sub(r"[^A-Za-z0-9_-]", "-", t["id"]))
     os.makedirs(os.path.dirname(wt), exist_ok=True)
     exists = git(["rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], root).returncode == 0
@@ -2229,6 +2409,15 @@ def finish_ticket(t):
         remove_worktree(t)
         set_outcome(t, "failed", status_cause(t), how=f"確かめ方 `{diff_how(t)}`")
         return
+    if t.get("quest"):
+        # クエストは本流へ入れない。ブランチに残してボードを確認待ちにする（quest_settle）。本流へは見てから nextjob.py land
+        remove_worktree(t)
+        m.update(state="quest_review", note=f"クエストのブランチ {branch} に残した（本流へは入れていない）")
+        how = f"中身 `{diff_how(t)}` ／ 採るなら `python \"$HOME/.claude/tools/nextjob.py\" land board {t['quest']}`"
+        if t.get("status") == "needs_permission":
+            how = "許可が要る操作: " + permission_detail(t) + " ／ " + how
+        set_outcome(t, "hold", f"クエスト {t['quest']} をブランチ {branch} に作った。ボードは確認待ち（review）", how=how)
+        return
     # 合流しないプロジェクト（③8）と、ゲームのプロジェクトの decide（③6）は、ブランチに作るまでで保留
     if project_in(t, NO_MERGE_PROJECTS):
         files = names(["diff", "--name-only", f"{base}...{branch}"], root)
@@ -2468,6 +2657,8 @@ def finalize_night(reason, path=None, previous=False):
                 set_outcome(t, "failed", "司令塔が行き先を決められなかった（ブラウニーの不具合。ブランチと進捗ファイルを確かめる）", night=night)
     if unstarted:
         d["tickets"] = [t for t in d["tickets"] if not any(t is u for u in unstarted)]
+    for t in d.get("tickets", []):
+        quest_settle(t)  # 途中で夜が終わったクエストを、ブラウニーの作業中のまま残さない
     write_json(path, d)
 
 
@@ -2603,7 +2794,7 @@ def revive_leftovers():
     n = 0
     for t in d.get("tickets", []):
         if (t.get("status") in ("gave_up", "error", "blocked") and t.get("revived", 0) < MAX_REVIVE_PER_TICKET
-                and not t.get("no_revive") and not t.get("outside")
+                and not t.get("no_revive") and not t.get("outside") and not t.get("quest")
                 and t.get("worked_sec", 0) < TICKET_TIMEOUT_SEC):
             prev = t["status"]
             t.update(status="pending", sessions=0, revived=t.get("revived", 0) + 1,
@@ -2618,10 +2809,138 @@ def revive_leftovers():
     return n
 
 
+# ---------------------------------------------------------------- クエストボード（[W-006]・2026-11-14）
+# ボード（~/.claude/nextjobs/board.json・[E-081]）の仕事は、開いていて手が空いたセッションしか取らない。誰もセッションを開いていない夜は
+# 1件も進まないので、ブラウニーが仕分けの票を出し切った後に1件ずつ取る。票は司令塔が機械で作る（トークン0）。
+# 作業はクエストのブランチ claude/quest-q-<n> で行い、本流へは入れない。済んだらボードを確認待ち（review）にし、
+# 本流へ入れるのは今までどおりエヴァか司令塔が見てから（nextjob.py land board Q-<n>）。
+BOARD_ON = os.environ.get("NIGHT_BOARD", "1") != "0"
+BOARD_MAX = int(os.environ.get("NIGHT_BOARD_MAX", "5"))        # 一晩に票にするクエストの上限
+BOARD_SIZES = {x.strip().upper() for x in os.environ.get("NIGHT_BOARD_SIZES", "S,M").split(",") if x.strip()}
+BOARD_TRIES = int(os.environ.get("NIGHT_BOARD_TRIES", "2"))    # 同じクエストをブラウニーが試す回数（夜をまたいで通算）
+NEXTJOB_PY = os.environ.get("NIGHT_NEXTJOB_PY") or os.path.join(os.path.expanduser("~"), ".claude", "tools", "nextjob.py")
+BOARD_BY = "brownie"   # ボードの「作業中」の持ち主。対話のセッションの UUID と重ならない
+_nextjob = {}
+
+
+def nextjob():
+    """~/.claude/tools/nextjob.py を読み込む（鍵・読み書き・取れるかの判定を二重に持たない）。"""
+    if "m" not in _nextjob:
+        spec = importlib.util.spec_from_file_location("nextjob_for_brownie", NEXTJOB_PY)
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        _nextjob["m"] = m
+    return _nextjob["m"]
+
+
+def board_skip_reason(j):
+    """ブラウニーが取らないクエストなら理由を返す（取れるなら None）。nextjob の eligible（未着手・git 管理・書くファイルの重なり）は通った前提。"""
+    if str(j.get("size") or "M").upper() not in BOARD_SIZES:
+        return f"大きさ {j.get('size')} は夜に回さない（{'・'.join(sorted(BOARD_SIZES))} だけ）"
+    if j.get("brownie_tries", 0) >= BOARD_TRIES:
+        return f"ブラウニーが {j['brownie_tries']} 回試して戻した"
+    pj = j.get("project") or ""
+    root = nextjob().repo_of(j)[0]
+    for p in (pj, root):
+        if not p or not inside_dir(p, EVAR) or same_path(p, EVAR):
+            return "Workspace のプロジェクトの外か直下（~/.claude のフック・道具はブラウニーの線の外）"
+    if project_in({"project_dir": pj}, NO_MERGE_PROJECTS):
+        return "ブラウニーが合流しないプロジェクト"
+    return None
+
+
+def board_candidates(exclude=()):
+    """今ブラウニーが取れるクエスト（ボードの順）。"""
+    if not BOARD_ON or not os.path.isfile(NEXTJOB_PY):
+        return []
+    try:
+        nj = nextjob()
+        rows = nj.eligible(nj.load(nj.BOARD), "")
+        return [j for j in rows if j["id"] not in exclude and not board_skip_reason(j)]
+    except Exception as ex:  # ボードが壊れていても夜は止めない
+        log(f"クエストボードを読めなかった: {ex}")
+        return []
+
+
+def quest_ticket(j):
+    n, text, pj = j["id"], " ".join(str(j["text"]).split()), j["project"]
+    files = [os.path.join(pj, x) for x in re.split(r"[,、\s]+", j.get("files") or "") if x.strip()]
+    return {"id": "quest-" + n.lower(), "quest": n, "quest_branch": "claude/quest-" + n.lower(), "project_dir": pj,
+            "title": f"クエスト {n}: " + (text[:60] + "…" if len(text) > 60 else text),
+            "source": f"クエストボード {n}（~/.claude/nextjobs/board.json）", "kind": "run", "goal": text,
+            "files": files or ["（クエストの本文から決める。書いてよいのは作業コピーの中だけ）"],
+            "inputs": "クエストの本文（goal）と、そこに出てくるファイル・判断ログの項目",
+            "read_scope": "必読: プロジェクトの CLAUDE.md と、goal に出てくるファイル／凍結: HANDOFF.md の §0",
+            "done_check": "goal に書かれた「完了の判定」。書かれていなければ、変更が goal を満たすことを試験かコマンドで確かめる",
+            "effort": "medium", "priority": 9, "status": "pending", "sessions": 0}
+
+
+def add_board_ticket():
+    """仕分けの票が尽きたとき、クエストを1件取って今夜の票にする（足したら 1）。取るのは鍵の中で、未着手のままのものだけ。"""
+    if not BOARD_ON:
+        return 0
+    data = read_json(TONIGHT, None)
+    if data is None or data.get("night") != night_date():
+        data = {"night": night_date(), "tickets": [], "skipped": []}
+    tickets = data.setdefault("tickets", [])
+    taken = {t["quest"] for t in tickets if t.get("quest")}
+    if len(taken) >= BOARD_MAX:
+        return 0
+    for j in board_candidates(taken):
+        nj = nextjob()
+        with nj.Lock(nj.BOARD):
+            d = nj.load(nj.BOARD)
+            q = next((x for x in d["jobs"] if x["id"] == j["id"]), None)
+            if not q or q.get("status") != "open":
+                continue  # 読んだ後に誰かが取った・閉じた
+            q.update(status="taken", by=BOARD_BY, by_name="ブラウニー", session=RUN_ID or night_date(), taken=nj.now(),
+                     brownie_tries=q.get("brownie_tries", 0) + 1)
+            nj.save(d)
+        t = quest_ticket(q)
+        tickets.append(t)
+        write_json(TONIGHT, data)
+        log(f"クエストボードから {q['id']} を取った（今夜 {len(taken) + 1} 件目・{q.get('size', 'M')}）: {t['title']}")
+        return 1
+    return 0
+
+
+def quest_settle(t):
+    """クエストの票の行き先をボードへ写す。ブランチに残せた＝確認待ち（review）、それ以外＝未着手に戻す（ブランチがあれば残る）。
+    まだ途中（pending で行き先が無い）の票は触らない。"""
+    if not t.get("quest") or t.get("quest_settled") or (t.get("status") == "pending" and not t.get("outcome")):
+        return
+    m = t.get("merge") if isinstance(t.get("merge"), dict) else {}
+    review = m.get("state") == "quest_review"
+    cause = str((t.get("outcome") or {}).get("cause") or status_cause(t))
+    try:
+        nj = nextjob()
+        with nj.Lock(nj.BOARD):
+            d = nj.load(nj.BOARD)
+            q = next((x for x in d["jobs"] if x["id"] == t["quest"]), None)
+            if not q or q.get("status") != "taken" or q.get("by") != BOARD_BY:
+                log(f"  クエスト {t['quest']} はもうブラウニーの作業中ではないので、ボードを変えなかった")
+            elif review:
+                q.update(status="review", done=nj.now(), root=t["repo"], branch=t["branch"],
+                         note=f"ブラウニー（夜 {night_date()}）: " + (one_liner(t) or cause)[:200])
+                q.pop("worktree", None)
+                nj.save(d)
+                log(f"  クエスト {t['quest']} を確認待ちにした（ブランチ {t['branch']}）")
+            else:
+                q.update(status="open", by="", by_name="", note=f"ブラウニーが試して戻した（夜 {night_date()}・{t.get('status')}）: {cause[:200]}")
+                q.pop("worktree", None)
+                nj.save(d)
+                log(f"  クエスト {t['quest']} を未着手に戻した")
+    except Exception as ex:
+        log(f"  クエスト {t['quest']} のボードを書けなかった: {ex}")
+        return
+    t["quest_settled"] = True
+
+
 # 作業役に見せない（司令塔の内部状態）
 INTERNAL_KEYS = ("status", "sessions", "cost", "judge_note", "judge_reopened", "repo", "base", "branch", "worktree", "merge", "gate",
                  "blocked_retried", "revived", "retry_note", "resolver_used", "reviewed", "review", "outcome", "deadline",
-                 "last_result", "last_session", "worked_sec", "outside", "no_revive", "gate_file", "limit_requeued", "waiting")
+                 "last_result", "last_session", "worked_sec", "outside", "no_revive", "gate_file", "limit_requeued", "waiting",
+                 "quest_branch", "quest_settled")
 
 
 def work(t, remaining):
@@ -2641,7 +2960,14 @@ def work(t, remaining):
     if wt:
         ticket_view = remap(ticket_view, *wt)
     no_merge = project_in(t, NO_MERGE_PROJECTS) or (t.get("kind") == "decide" and project_in(t, GAME_PROJECTS))
-    note = (f"ブランチ `{t['branch']}` の作業コピー（`{t['worktree']}`）。本流 `{t['base']}`（`{t['repo']}`）へは、"
+    if wt and t.get("quest"):
+        note = (f"ブランチ `{t['branch']}` の作業コピー（`{t['worktree']}`）。**この票はクエストボードの仕事（{t['quest']}）**。"
+                "本流へは入れない（ブランチに残し、朝にエヴァが見てから本流へ入れる）。判断は推奨で決め、決めた理由を「判断した所と理由」に書く。"
+                "記録は、この作業コピーの中のプロジェクトの DECISIONS.md に、番号を `<接頭辞>-NEW` として書く（本流へ入れるときに番号が振られる）。"
+                "ブランチの切り替え・マージ・本流の直接編集はしない。**HANDOFF.md の §0 は書かない**。")
+    else:
+        note = None
+    note = note or (f"ブランチ `{t['branch']}` の作業コピー（`{t['worktree']}`）。本流 `{t['base']}`（`{t['repo']}`）へは、"
             "作業票が done か needs_decision で終わったら、司令塔が git 統合の入口（wt.py finish）を通して入れる。"
             "ブランチの切り替え・マージ・本流の直接編集はしない。**HANDOFF.md の §0 は書かない**（書いたブランチは合流の入口に弾かれる。"
             "§0 に載せたいことは、DECISIONS.md の本文に「§0 へ: 〜」の1行で残す）。" if wt
@@ -2736,7 +3062,8 @@ ORDER = {"needs_permission": 0, "needs_decision": 1, "blocked": 2, "error": 3, "
 MERGE_JA = {"merged": "✅ 合流済み（wt.py finish）", "no_changes": "変更なし（ブランチは消した）", "not_merged": "⏸ 合流せずブランチを残した",
             "conflict": "⚠ 衝突を解けずブランチを残した", "check_failed": "⚠ 検査で弾かれた", "held": "⏸ 保留（エヴァの許可待ち）",
             "busy": "⏸ 本体が使用中で合流を待っている", "abnormal": "⚠ 合流の入口が異常終了", "danger": "⚠ リンクか .git の異常で触らずに残した",
-            "direct": "本流に直接書いた", "kept": "⏸ ブランチのまま残した", "no_worktree": "⚠ 作業コピーを作れなかった（直接は書いていない）"}
+            "direct": "本流に直接書いた", "kept": "⏸ ブランチのまま残した", "no_worktree": "⚠ 作業コピーを作れなかった（直接は書いていない）",
+            "quest_review": "⏸ クエストのブランチに残した（ボードは確認待ち）"}
 
 # wt.py finish（~/.claude/tools/wt.py の rep.out と remove_worktree）と git がよく返す英語の理由 → 朝の報告の1枚目に出す日本語の一言。
 # 上から順に置き換え、表に無い英語はそのまま残す。台帳・t["merge"]・全文ファイルには原文を残す（[E-045追記] の判断待ち②）。
@@ -3064,7 +3391,9 @@ def compute_end(started):
 
 def preflight():
     """始めてよいかを確かめる。だめなら理由をログに書いて False。"""
-    if production() and selected_projects() is None:
+    if production() and selected_projects() is None and board_candidates():
+        log(f"プロジェクトは選ばれていないので、仕分けはせず、クエストボードだけを進める（今取れるクエスト {len(board_candidates())} 件）")
+    elif production() and selected_projects() is None:
         log("進めるプロジェクトが選ばれていないので始めない（projects.txt に有効な行が無い。「ブラウニーを始める」の選択画面で選ぶ）")
         toast("ブラウニーを始めませんでした", "進めるプロジェクトが選ばれていません。「ブラウニーを始める」で番号を選んでください")
         return False
@@ -3089,6 +3418,9 @@ def preflight():
         log(f"{disk}ので始めない（NIGHT_MIN_FREE_PCT・NIGHT_MIN_FREE_GB で変えられる）")
         toast("ブラウニーを始めませんでした", disk)
         return False
+    # ログインは自己試験（約40秒）より先に確かめる。偽の claude では NIGHT_AUTH_PREFLIGHT=1 のときだけ（試験用）
+    if (production() or os.environ.get("NIGHT_AUTH_PREFLIGHT") == "1") and not auth_preflight():
+        return False
     if production() and os.environ.get("NIGHT_SKIP_SELFTEST") != "1":
         log("自己試験（偽の claude・トークン0）を流してから始める")
         # パイプではなくファイルで受け、固まったら子孫ごと止める（②7）
@@ -3107,8 +3439,13 @@ def step(st, started):
     """ブラウニーの1歩。止めるときは理由を返す（続けるなら None）。"""
     if os.path.exists(STOP):
         return "「ブラウニーを止める」が押された"
-    if night_over():
+    if END_TS is not None and time.time() >= END_TS:
         return f"夜の終わり（{datetime.datetime.fromtimestamp(END_TS):%m/%d %H:%M}）に達した"
+    if morning_closed():
+        return morning_reason()
+    broken = auth_stop()
+    if broken:
+        return broken
     if BUDGET_USD - spent_tonight() < 1.0:
         return f"一晩の上限 ${BUDGET_USD:.0f} に達した（残り $1 未満）"
     disk = disk_problem()
@@ -3133,7 +3470,10 @@ def step(st, started):
     todo = [t for t in (data or {}).get("tickets", []) if t.get("status") == "pending"] if fresh else []
     if not todo:
         h = sources_hash()
-        if st["triaged"] >= MAX_TRIAGE_PER_NIGHT or h == st["last_hash"]:
+        board_only = production() and selected_projects() is None  # プロジェクトを選ばずに始めた夜は、仕分けをせずボードだけを進める
+        if board_only or st["triaged"] >= MAX_TRIAGE_PER_NIGHT or h == st["last_hash"]:
+            if add_board_ticket():
+                return None  # 仕分けの票が尽きたので、クエストボードから1件取った（[W-006]）
             if revive_leftovers():
                 return None  # 新しい作業票が無く時間が余っているので、残り物をブランチの続きから再開する
             write_report(started)
@@ -3151,6 +3491,10 @@ def step(st, started):
         if gate:
             return None if gate == "waited" else gate
         res, tickets = triage()
+        if auth_broken(res) and st.get("triage_auth", 0) < 3:
+            # 認証のエラーで落ちた仕分けは回数に数えない。次の step の先頭（auth_stop）が確かめ直し、切れていれば夜を終え、通ればやり直す
+            st["triage_auth"] = st.get("triage_auth", 0) + 1
+            return None
         if hit_usage_limit(res) and st.get("triage_limited", 0) < 3:
             # 上限で断られた仕分けは回数に数えない（数えると、4回断られただけでその夜は仕分けをしなくなる）。数えないのは3回まで
             st["triage_limited"] = st.get("triage_limited", 0) + 1
@@ -3190,6 +3534,7 @@ def step(st, started):
     except Exception as ex:  # 1票の不具合で夜全体を止めない
         ticket_crashed(t, ex)
         res, stt = {"is_error": False, "total_cost_usd": 0, "result": ""}, "error"
+    quest_settle(t)  # クエストの票は、行き先が決まったらボードへ写す（確認待ち／未着手に戻す）
     # 作業票の状態を書き戻す（仕分け結果の他の票・審判官の差し戻しは変えない）
     save_ticket(t)
     write_report(started)
@@ -3230,7 +3575,7 @@ def main():
 
 
 def run_night():
-    global _started, NIGHT, RUN_ID, END_TS, GATE_KEY
+    global _started, NIGHT, RUN_ID, END_TS, GATE_KEY, WAKE_TS
     if os.path.exists(STOP):
         os.remove(STOP)
     if not os.path.exists(INBOX):
@@ -3239,6 +3584,7 @@ def run_night():
     NIGHT = os.environ.get("NIGHT_LABEL") or calendar_night()  # 夜の名前は起動時に1回だけ決める（②3）
     RUN_ID = f"{started:%Y%m%dT%H%M%S}-{os.getpid()}"         # 費用はこの夜の回で数える（②2）
     END_TS = compute_end(started)
+    WAKE_TS = compute_wake(started)
     GATE_KEY = secrets.token_bytes(32)                          # 関門の情報ファイルの署名鍵（③4）。セッションには渡さない
     finalize_previous()
     keep_awake(True)
@@ -3252,6 +3598,16 @@ def run_night():
     log(f"利用枠: 5時間枠 {USAGE_WARN_PCT:g}% で知らせ、{USAGE_HOLD_PCT:g}%（7日枠は {USAGE_WEEK_HOLD_PCT:g}%）で新しいセッションを始めるのをやめて"
         + ("枠が戻るまで待つ" if USAGE_WAIT else "夜を終える")
         + (f"。いま {usage_window.label(usage_state(), time.time())}" if usage_window.live(usage_state(), time.time()) else ""))
+    if WAKE_TS is not None:
+        cap = morning_cap()
+        log(f"朝の守り: 起きる時刻 {datetime.datetime.fromtimestamp(WAKE_TS):%m/%d %H:%M}。トークンを使うのは "
+            f"{datetime.datetime.fromtimestamp(cap):%m/%d %H:%M} まで（今の5時間枠の戻る時刻で延びることがある）。その前に夜を終える")
+    else:
+        log("朝の守り: なし（起きる時刻が 0）")
+    if WEEK_PACE > 0:
+        pc = usage_window.week_pace(usage_state(), time.time(), WEEK_PACE, WEEK_PACE_FLOOR)
+        log("7日枠: 週の経過の線を超えている間は新しい票を始めない"
+            + (f"（いま {pc['pct']:.0f}%・線 {pc['line']:.0f}%）" if pc else "（7日枠の記録がまだ無い。最初のセッションで分かる）"))
     heartbeat(force=True, phase="起動")
     try:
         stale = stale_dirty()
@@ -3312,7 +3668,10 @@ def run_night():
             path = "（報告を書けなかった）"
             log("報告を書くときに例外:\n" + traceback.format_exc())
         log(f"ブラウニーを終了: {reason}。報告 {path}")
-        toast("ブラウニーを終了しました", f"{reason}。${spent_tonight():.2f} 使用。報告: BrownieProject/reports/{night_date()}.md")
+        if reason and reason.startswith(AUTH_REASON):
+            alert("ブラウニーはログイン切れで止まりました", f"{AUTH_FIX}。報告: BrownieProject/reports/{night_date()}.md")
+        else:
+            alert("ブラウニーを終了しました", f"{reason}。${spent_tonight():.2f} 使用。報告: BrownieProject/reports/{night_date()}.md")
 
 
 if __name__ == "__main__":

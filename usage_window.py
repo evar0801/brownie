@@ -119,6 +119,21 @@ def verdict(state, now, hold_pct, week_hold_pct):
     return max(over, key=lambda o: o["until"]) if over else None
 
 
+def week_pace(state, now, ratio=1.0, floor=0.0):
+    """7日枠を、週の経過に沿った線と比べる（[W-007]）。線＝週の始まりからの経過の割合 × 100 × ratio（%）と floor の大きい方。
+    このまま線の上を進むと、週の終わりにちょうど使い切る。使用率が線以上なら、ブラウニーが使うとエヴァの分を食う。
+    floor は週の始まりの数時間の逃げ道（線がほぼ 0% なので、少しでも使っていると一切動けなくなる）。
+    {"pct": 今の使用率, "line": 線, "until": 線が今の使用率に追いつく時刻, "resetsAt": 7日枠の戻る時刻} か None（7日枠が分からない）。"""
+    v = live(state, now).get("seven_day")
+    if v is None or ratio <= 0:
+        return None
+    start = v["resetsAt"] - SPAN_OTHER
+    frac = min(1.0, max(0.0, (now - start) / SPAN_OTHER))
+    p = v["utilization"] * 100
+    until = start + min(1.0, p / (100 * ratio)) * SPAN_OTHER
+    return {"pct": p, "line": max(frac * 100 * ratio, floor), "until": min(until, v["resetsAt"]), "resetsAt": v["resetsAt"]}
+
+
 def clock(ts, now=None):
     """戻る時刻の表示。今日なら HH:MM、別の日なら M/D HH:MM。"""
     d = datetime.datetime.fromtimestamp(ts)

@@ -53,6 +53,10 @@ if _us and os.path.isfile(_us):
                 "status": "rejected" if _it.get("limit") else "allowed", "resetsAt": _it["resetsAt"], "rateLimitType": "five_hour",
                 "unifiedWindows": {"five_hour": {"utilization": _it["u"], "resetsAt": _it["resetsAt"]},
                                    "seven_day": {"utilization": 0.01, "resetsAt": _it["resetsAt"] + 600000}}}}), flush=True)
+        if _it.get("auth"):  # ログイン切れ（test_auth.py。文は 2026-10-13 の実物）
+            print(json.dumps({"type": "result", "subtype": "error", "is_error": True, "total_cost_usd": 0, "num_turns": 1, "session_id": sid,
+                              "result": "Failed to authenticate: OAuth session expired and could not be refreshed"}))
+            sys.exit(0)
         if _it.get("limit"):
             print(json.dumps({"type": "result", "subtype": "error", "is_error": True, "total_cost_usd": 0, "num_turns": 1, "session_id": sid,
                               "result": "You've hit your usage limit. Your limit will reset at 5am"}))
