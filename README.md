@@ -1,5 +1,7 @@
 # brownie
 
+[![tests](https://github.com/evar0801/brownie/actions/workflows/test.yml/badge.svg)](https://github.com/evar0801/brownie/actions/workflows/test.yml)
+
 **不在の間に、溜めた作業を1件ずつ使い捨ての Claude Code セッションで進める無人実行の司令塔。**
 司令塔は Python（`runner.py`）で、LLM ではない。待ちと取りまとめにトークンを使わない。
 
