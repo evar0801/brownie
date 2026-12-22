@@ -1,0 +1,31 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  selftest:
+    # 本物の claude は呼ばない（tests/fake_claude.py を使う）。test_records_later.py（wt.py）と test_board.py（nextjob.py）は、同梱していない道具が要るので外す
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        test: [selftest, test_guard, test_lineguard, test_guard_holes, test_leads, test_precheck, test_reflow, test_usage_window, test_auth, test_morning]
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: git config --global user.name ci && git config --global user.email ci@example.com
+      - run: python make_settings.py
+      - run: python tests/${{ matrix.test }}.py
+        env:   # 既定の一時フォルダは短い名前（RUNNER~1）で、git の返すパスと比べると食い違う
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
